@@ -21,6 +21,7 @@
   const recentKey = 'sm-docs-recent-symbols';
   const recentLimit = 4;
   const popupLimit = 6;
+  const secondaryDocumentationWeight = 0.4;
   const pageStep = 20;
 
   let selectedIndex = -1;
@@ -263,10 +264,12 @@
     return section;
   };
 
-  const documentationSearch = async (query, environment, maximum, symbolResults) => {
+  const documentationSearch = async (query, environment, maximum, symbolResults, request) => {
     const pagefind = await loadPagefind();
+    if (request && request !== popupRequest) return;
     const searchOptions = environment === 'All' ? {} : { filters: { environment } };
     const search = await pagefind.search(query, searchOptions);
+    if (request && request !== popupRequest) return;
     const requested = Math.max(maximum * 2, 12);
     const selected = search.results.slice(0, requested);
     const loaded = await Promise.all(selected.map(async (result) => ({
@@ -309,12 +312,7 @@
     };
   };
 
-  const combinedSearch = async (query, environment, documentationLimit) => {
-    const state = await loadSymbolState();
-    const symbols = window.SmDocsSearch.search(state, query, {
-      environment,
-      currentEnvironment,
-    });
+  const withDocumentation = async (query, environment, documentationLimit, symbols, request) => {
     let documentation;
     try {
       documentation = await documentationSearch(
@@ -322,6 +320,7 @@
         environment,
         documentationLimit,
         symbols.results,
+        request,
       );
     } catch (error) {
       console.error('Documentation search failed', error);
@@ -375,12 +374,14 @@
     }
   };
 
+  const symbolsFirst = (symbols) => symbols.length > 0 && symbols[0].tier < 7;
+
   const mergeSearchResults = (output) => {
     const symbols = output.symbols.results;
     const documentation = output.documentation.records;
-    const documentationFirst = !symbols.length || symbols[0].tier >= 7;
+    const documentationFirst = !symbolsFirst(symbols);
     const symbolWeight = documentationFirst ? 0.65 : 1;
-    const documentationWeight = documentationFirst ? 1 : 0.4;
+    const documentationWeight = documentationFirst ? 1 : secondaryDocumentationWeight;
     return [
       ...symbols.map((record, index) => ({
         record,
@@ -400,18 +401,26 @@
     });
   };
 
-  const renderPopupResults = (query, output) => {
-    const results = mergeSearchResults(output).slice(0, popupLimit);
-
-    if (results.length) {
-      const section = document.createElement('section');
+  const appendPopupResults = (query, results) => {
+    let section = popoverResults.querySelector('section');
+    if (!section) {
+      section = document.createElement('section');
       section.setAttribute('aria-label', 'Search results');
-      results.forEach(({ record, source }) => section.append(
-        source === 'symbol'
-          ? createSymbolResult(record, query, { compact: true, popupOption: true })
-          : createDocumentationResult(record, { compact: true, popupOption: true })
-      ));
       popoverResults.append(section);
+    }
+    // Keep early options in place so focus and arrow-key selection survive.
+    results.slice(section.childElementCount, popupLimit).forEach(({ record, source }) => {
+      const options = { compact: true, popupOption: true };
+      section.append(source === 'symbol'
+        ? createSymbolResult(record, query, options)
+        : createDocumentationResult(record, options));
+    });
+  };
+
+  const renderPopupResults = (query, output) => {
+    const results = mergeSearchResults(output);
+    if (results.length) {
+      appendPopupResults(query, results);
     } else {
       const empty = document.createElement('p');
       empty.className = 'search-empty';
@@ -439,19 +448,42 @@
     seeAll.hidden = true;
   };
 
+  const finishPopupSearch = async (request, symbols) => {
+    const { query, environment } = request;
+    const output = await withDocumentation(query, environment, popupLimit, symbols, request);
+    if (request !== popupRequest) return;
+    renderPopupResults(query, output);
+    popover.setAttribute('aria-busy', 'false');
+  };
+
   const runPopupSearch = async (request) => {
     const { query, environment } = request;
-    try {
-      const output = query
-        ? await combinedSearch(query, environment, popupLimit)
-        : await loadSymbolState();
-      if (request !== popupRequest) return;
-      if (query) renderPopupResults(query, output);
-      else renderPopupInitial(output);
+    const state = await loadSymbolState();
+    if (request !== popupRequest) return;
+    if (!query) {
+      renderPopupInitial(state);
       popover.setAttribute('aria-busy', 'false');
-    } catch (error) {
-      if (request === popupRequest) showPopupError(error);
+      return;
     }
+
+    const symbols = window.SmDocsSearch.search(state, query, {
+      environment,
+      currentEnvironment,
+      suggestions: false,
+    });
+    if (!symbolsFirst(symbols.results)) return finishPopupSearch(request, symbols);
+
+    // Only show symbols that outrank even the highest possible Pagefind hit.
+    const leading = symbols.results.slice(0, popupLimit)
+      .filter((_, index) => 1 / (index + 1) > secondaryDocumentationWeight)
+      .map((record) => ({ record, source: 'symbol' }));
+    appendPopupResults(query, leading);
+    popoverStatus.textContent = 'Searching documentation…';
+    request.timer = setTimeout(() => {
+      finishPopupSearch(request, symbols).catch((error) => {
+        if (request === popupRequest) showPopupError(error);
+      });
+    }, 60);
   };
 
   const renderPageResults = (query, output) => {
@@ -534,7 +566,13 @@
     searchPage.setAttribute('aria-busy', 'true');
     searchPageStatus.textContent = 'Searching…';
     try {
-      const output = await combinedSearch(query, pageEnvironment, pageLimit);
+      const state = await loadSymbolState();
+      if (version !== pageVersion) return;
+      const symbols = window.SmDocsSearch.search(state, query, {
+        environment: pageEnvironment,
+        currentEnvironment,
+      });
+      const output = await withDocumentation(query, pageEnvironment, pageLimit, symbols);
       if (version !== pageVersion) return;
       renderPageResults(query, output);
       updatePageUrl();
@@ -547,13 +585,7 @@
     }
   };
 
-  const startPopupSearch = (request) => {
-    clearTimeout(request.timer);
-    request.promise ??= runPopupSearch(request);
-    return request.promise;
-  };
-
-  const schedulePopupSearch = (delay = 0) => {
+  const startPopupSearch = () => {
     clearTimeout(popupRequest?.timer);
     const query = input.value.trim();
     const request = { query, environment: searchPage ? pageEnvironment : 'All' };
@@ -565,12 +597,13 @@
     seeAll.href = searchPageUrl(query, request.environment).href;
     openPopover();
     setPopupBusy(true, query ? 'Searching…' : 'Loading recent symbols…');
-    if (delay) request.timer = setTimeout(() => startPopupSearch(request), delay);
-    else startPopupSearch(request);
+    request.ready = runPopupSearch(request).catch((error) => {
+      if (request === popupRequest) showPopupError(error);
+    });
   };
 
-  input.addEventListener('focus', () => schedulePopupSearch());
-  input.addEventListener('input', () => schedulePopupSearch(140));
+  input.addEventListener('focus', startPopupSearch);
+  input.addEventListener('input', startPopupSearch);
   input.addEventListener('keydown', async (event) => {
     if (event.isComposing) return;
     const options = popupOptions();
@@ -584,8 +617,7 @@
       event.preventDefault();
       const request = popupRequest;
       if (!request) return;
-      // Flush the debounce or wait for the search already running for this input.
-      await startPopupSearch(request);
+      await request.ready;
       if (request !== popupRequest || document.activeElement !== input) return;
       const selected = popupOptions()[selectedIndex < 0 ? 0 : selectedIndex];
       if (selected) selected.click();
