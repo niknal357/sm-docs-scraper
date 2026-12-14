@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: "23 * * * *"
   workflow_dispatch:
+    inputs:
+      site_commit:
+        description: "Optional full commit SHA containing a prebuilt public site at its root"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -44,6 +49,7 @@ jobs:
         uses: actions/configure-pages@v6
 
       - name: Download API source
+        if: inputs.site_commit == ''
         run: uv run python download_docs.py --destination temp
 
       - name: Check API source
@@ -66,20 +72,35 @@ jobs:
         run: uv run python -m unittest discover -s tests
 
       - name: Download deployed page digests
-        if: steps.source_check.outputs.changed == 'true'
+        if: steps.source_check.outputs.changed == 'true' && inputs.site_commit == ''
         run: |
           uv run python page_digests.py \
             --site-url "${{ steps.pages.outputs.base_url }}" \
             --output temp/previous-page-digests.json
 
       - name: Build site
-        if: steps.source_check.outputs.changed == 'true'
+        if: steps.source_check.outputs.changed == 'true' && inputs.site_commit == ''
         run: |
           uv run python main.py \
             --source-root temp \
             --previous-page-digests temp/previous-page-digests.json
         env:
           SM_DOCS_SITE_URL: ${{ steps.pages.outputs.base_url }}
+
+      - name: Load prebuilt site and verify it matches the deployed API
+        if: inputs.site_commit != ''
+        env:
+          SITE_COMMIT: ${{ inputs.site_commit }}
+          SITE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          [[ "$SITE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 origin "$SITE_COMMIT"
+          mkdir -p dist/html
+          git archive "$SITE_COMMIT" | tar -x -C dist/html
+          test -s dist/html/index.html
+          cmp content/site/search.js dist/html/assets/search.js
+          curl --fail --silent --show-error --location "${SITE_URL%/}/api-source.sha256" \
+            | cmp - dist/html/api-source.sha256
 
       - name: Check search quality
         if: steps.source_check.outputs.changed == 'true'

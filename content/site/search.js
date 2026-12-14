@@ -25,11 +25,10 @@
 
   let selectedIndex = -1;
   let optionSequence = 0;
-  let popupVersion = 0;
+  let popupRequest;
   let pageVersion = 0;
   let pageEnvironment = 'All';
   let pageLimit = pageStep;
-  let inputTimer;
   let symbolStatePromise;
   let pagefindPromise;
 
@@ -138,16 +137,14 @@
 
   const popupOptions = () => [...popoverResults.querySelectorAll('[role="option"]')];
 
-  const selectOption = (optionOrIndex) => {
+  const selectOption = (nextIndex) => {
     const options = popupOptions();
     if (!options.length) {
       selectedIndex = -1;
       input.removeAttribute('aria-activedescendant');
       return;
     }
-    const index = typeof optionOrIndex === 'number'
-      ? (optionOrIndex + options.length) % options.length
-      : options.indexOf(optionOrIndex);
+    const index = (nextIndex + options.length) % options.length;
     selectedIndex = index;
     options.forEach((option, optionIndex) => {
       option.setAttribute('aria-selected', String(optionIndex === index));
@@ -171,7 +168,6 @@
       optionSequence += 1;
       link.setAttribute('role', 'option');
       link.setAttribute('aria-selected', 'false');
-      link.addEventListener('mouseenter', () => selectOption(link));
       link.addEventListener('click', () => closePopover());
     }
     if (onSelect) link.addEventListener('click', onSelect);
@@ -349,7 +345,8 @@
   const closePopover = () => {
     popover.hidden = true;
     input.setAttribute('aria-expanded', 'false');
-    popupVersion += 1;
+    clearTimeout(popupRequest?.timer);
+    popupRequest = undefined;
     resetSelection();
   };
 
@@ -358,37 +355,23 @@
     popoverStatus.textContent = status;
   };
 
-  const renderPopupInitial = async () => {
-    const version = ++popupVersion;
-    openPopover();
-    setPopupBusy(true, 'Loading recent symbols…');
-    try {
-      const state = await loadSymbolState();
-      if (version !== popupVersion) return;
-      const recent = readRecentIds().map((id) => state.recordsById.get(id)).filter(Boolean)
-        .slice(0, recentLimit);
-      popoverResults.replaceChildren();
-      optionSequence = 0;
-      resetSelection();
-      if (recent.length) {
-        const section = createSection('Recent', recent.length, true);
-        recent.forEach((record) => section.append(createSymbolResult(record, '', {
-          compact: true,
-          popupOption: true,
-        })));
-        popoverResults.append(section);
-        popoverStatus.textContent = `${recent.length} recent symbol${recent.length === 1 ? '' : 's'}`;
-      } else {
-        const empty = document.createElement('p');
-        empty.className = 'search-empty';
-        empty.textContent = 'Start typing to search.';
-        popoverResults.append(empty);
-        popoverStatus.textContent = 'Ready to search';
-      }
-      seeAll.hidden = true;
-      popover.setAttribute('aria-busy', 'false');
-    } catch (error) {
-      if (version === popupVersion) showPopupError(error);
+  const renderPopupInitial = (state) => {
+    const recent = readRecentIds().map((id) => state.recordsById.get(id)).filter(Boolean)
+      .slice(0, recentLimit);
+    if (recent.length) {
+      const section = createSection('Recent', recent.length, true);
+      recent.forEach((record) => section.append(createSymbolResult(record, '', {
+        compact: true,
+        popupOption: true,
+      })));
+      popoverResults.append(section);
+      popoverStatus.textContent = `${recent.length} recent symbol${recent.length === 1 ? '' : 's'}`;
+    } else {
+      const empty = document.createElement('p');
+      empty.className = 'search-empty';
+      empty.textContent = 'Start typing to search.';
+      popoverResults.append(empty);
+      popoverStatus.textContent = 'Ready to search';
     }
   };
 
@@ -418,9 +401,6 @@
   };
 
   const renderPopupResults = (query, output) => {
-    popoverResults.replaceChildren();
-    optionSequence = 0;
-    resetSelection();
     const results = mergeSearchResults(output).slice(0, popupLimit);
 
     if (results.length) {
@@ -442,10 +422,8 @@
     const total = output.symbols.results.length + output.documentation.total;
     const totalLabel = `${total}${output.documentation.hasMore ? '+' : ''}`;
     popoverStatus.textContent = `${totalLabel} result${total === 1 ? '' : 's'}`;
-    seeAll.href = searchPageUrl(query, searchPage ? pageEnvironment : 'All').href;
     seeAll.textContent = `See all results${total ? ` (${totalLabel})` : ''}`;
     seeAll.hidden = false;
-    popover.setAttribute('aria-busy', 'false');
   };
 
   const showPopupError = (error) => {
@@ -461,27 +439,18 @@
     seeAll.hidden = true;
   };
 
-  const runPopupSearch = async () => {
-    const query = input.value.trim();
-    if (!query) {
-      renderPopupInitial();
-      return;
-    }
-
-    const version = ++popupVersion;
-    openPopover();
-    setPopupBusy(true, 'Searching…');
-    seeAll.href = searchPageUrl(query, searchPage ? pageEnvironment : 'All').href;
+  const runPopupSearch = async (request) => {
+    const { query, environment } = request;
     try {
-      const output = await combinedSearch(
-        query,
-        searchPage ? pageEnvironment : 'All',
-        popupLimit,
-      );
-      if (version !== popupVersion) return;
-      renderPopupResults(query, output);
+      const output = query
+        ? await combinedSearch(query, environment, popupLimit)
+        : await loadSymbolState();
+      if (request !== popupRequest) return;
+      if (query) renderPopupResults(query, output);
+      else renderPopupInitial(output);
+      popover.setAttribute('aria-busy', 'false');
     } catch (error) {
-      if (version === popupVersion) showPopupError(error);
+      if (request === popupRequest) showPopupError(error);
     }
   };
 
@@ -578,17 +547,32 @@
     }
   };
 
-  const schedulePopupSearch = () => {
-    clearTimeout(inputTimer);
-    inputTimer = setTimeout(runPopupSearch, 140);
+  const startPopupSearch = (request) => {
+    clearTimeout(request.timer);
+    request.promise ??= runPopupSearch(request);
+    return request.promise;
   };
 
-  input.addEventListener('focus', () => {
-    if (input.value.trim()) runPopupSearch();
-    else renderPopupInitial();
-  });
-  input.addEventListener('input', schedulePopupSearch);
-  input.addEventListener('keydown', (event) => {
+  const schedulePopupSearch = (delay = 0) => {
+    clearTimeout(popupRequest?.timer);
+    const query = input.value.trim();
+    const request = { query, environment: searchPage ? pageEnvironment : 'All' };
+    popupRequest = request;
+    resetSelection();
+    popoverResults.replaceChildren();
+    optionSequence = 0;
+    seeAll.hidden = true;
+    seeAll.href = searchPageUrl(query, request.environment).href;
+    openPopover();
+    setPopupBusy(true, query ? 'Searching…' : 'Loading recent symbols…');
+    if (delay) request.timer = setTimeout(() => startPopupSearch(request), delay);
+    else startPopupSearch(request);
+  };
+
+  input.addEventListener('focus', () => schedulePopupSearch());
+  input.addEventListener('input', () => schedulePopupSearch(140));
+  input.addEventListener('keydown', async (event) => {
+    if (event.isComposing) return;
     const options = popupOptions();
     if (event.key === 'ArrowDown' && options.length) {
       event.preventDefault();
@@ -598,8 +582,14 @@
       selectOption(selectedIndex < 0 ? options.length - 1 : selectedIndex - 1);
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      if (options.length) options[selectedIndex < 0 ? 0 : selectedIndex].click();
-      else if (input.value.trim()) window.location.href = seeAll.href;
+      const request = popupRequest;
+      if (!request) return;
+      // Flush the debounce or wait for the search already running for this input.
+      await startPopupSearch(request);
+      if (request !== popupRequest || document.activeElement !== input) return;
+      const selected = popupOptions()[selectedIndex < 0 ? 0 : selectedIndex];
+      if (selected) selected.click();
+      else if (request.query) window.location.href = seeAll.href;
     } else if (event.key === 'Escape') {
       event.preventDefault();
       closePopover();

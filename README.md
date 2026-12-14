@@ -8,6 +8,14 @@ Downloads the Scrap Mechanic API documentation and generates Markdown and HTML d
 uv run python main.py
 ```
 
+If the official downloads are unavailable, reuse a previous download containing
+`json/`, `sm.lua`, and `api-source.sha256`. The generator verifies the JSON
+checksum before building. To reuse a download in `temp/`, run
+
+```bash
+uv run python main.py --source-root temp
+```
+
 Generated files:
 
 - `temp/json/`: downloaded source documentation
@@ -30,7 +38,9 @@ For GitHub Pages deployments, configure the custom domain in the repository's Pa
 
 The build date is always the current UTC date. The published API files do not identify a target game version.
 
-The Pages workflow periodically checks the official JSON documentation. Scheduled runs deploy only when its extracted contents differ from the last successful deployment. Pushes and manual runs always deploy. A failed check or build leaves the existing site online.
+The Pages workflow periodically checks the official JSON documentation. Scheduled runs deploy only when its extracted contents differ from the last successful deployment. Pushes to `main` and manual runs deploy after a successful build. A failed check or build leaves the existing site online.
+
+When downloads are unavailable, build locally with `--source-root` and push only the contents of `dist/html/` to a temporary branch in this repository. Run **Deploy GitHub Pages** on `main` with the temporary branch's full commit SHA in `site_commit`. This skips the download and build, verifies the API checksum against the live site and the search script against `main`, and runs the usual tests. Once deployment succeeds, the temporary branch can be deleted.
 
 Until December 8, 2026 at 05:01:01 UTC, downloads from `https://scrapmechanic.com` can retry an expired-certificate error with certificate date checks disabled. Normal HTTPS verification is always tried first; the retry still checks the hostname and trusted certificate chain. This temporary exception does not pin documentation content, so updates remain automatic.
 
@@ -53,4 +63,10 @@ Generate the site, then run:
 ```bash
 uv run python -m unittest discover -s tests
 node tests/search_quality.js
+```
+
+To test the search dropdown against the generated site with Chrome or Chromium installed, run
+
+```bash
+uv run --with playwright python tests/search_popup.py
 ```
