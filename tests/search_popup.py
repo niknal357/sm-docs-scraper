@@ -30,7 +30,7 @@ def main() -> None:
         bar = page.locator("#site-search-input")
         options = page.get_by_role("option")
 
-        # Enter during the debounce must not accept the previous prefix's result.
+        # Enter must not accept the previous prefix's result.
         page.goto(HOME)
         bar.fill("ar")
         expect(options.first).to_contain_text("addArrow")
@@ -59,15 +59,43 @@ def main() -> None:
         options.nth(1).click()
         expect(page).to_have_url(second)
 
-        # Enter while Pagefind is loading should wait for the combined results.
+        # Strong symbols are usable even if Pagefind never finishes.
         page.goto(HOME)
         pending = []
         page.route("**/pagefind.js", lambda route: pending.append(route), times=1)
         with page.expect_request("**/pagefind.js"):
             bar.fill("area")
+        expect(options.first).to_have_attribute("href", AREA_TRIGGER)
+        bar.press("Enter")
+        expect(page).to_have_url(AREA_TRIGGER)
+        pending.pop().abort()
+
+        # Appending documentation must preserve the selected symbol.
+        page.goto(HOME)
+        page.route("**/pagefind.js", lambda route: pending.append(route), times=1)
+        with page.expect_request("**/pagefind.js"):
+            bar.fill("local player")
+        bar.press("ArrowDown")
+        bar.press("ArrowDown")
+        selected = options.nth(1).get_attribute("href")
+        serve_site(pending.pop())
+        expect(page.locator("#search-see-all")).to_be_visible()
+        expect(options.nth(1)).to_have_attribute("aria-selected", "true")
+        bar.press("Enter")
+        expect(page).to_have_url(selected)
+
+        # A prose match can rank ahead of a weak symbol. Enter must wait for it.
+        page.goto(HOME + "search.html?q=collision+filter")
+        first_result = page.locator("#search-page-results .search-result-link").first
+        expected = first_result.get_attribute("href")
+        page.goto(HOME)
+        page.route("**/pagefind.js", lambda route: pending.append(route), times=1)
+        with page.expect_request("**/pagefind.js"):
+            bar.fill("collision filter")
+        expect(options).to_have_count(0)
         bar.press("Enter")
         serve_site(pending.pop())
-        expect(page).to_have_url(AREA_TRIGGER)
+        expect(page).to_have_url(expected)
 
         # Hold the search index until after Enter and Escape.
         page.goto(HOME)
